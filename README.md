@@ -15,7 +15,7 @@ These saved traces use the sample handbook and can be inspected without running 
 
 ## Architecture
 
-![Iterative evidence-seeking RAG workflow](imgs/workflow.png)
+![Iterative evidence-seeking RAG workflow](imgs/workflow_eng.png)
 
 | Stage | Implementation |
 | --- | --- |
