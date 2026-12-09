@@ -1,57 +1,34 @@
-# Agentic RAG: Iterative Evidence-Seeking Retrieval-Augmented Generation
+# Agentic RAG for Enterprise Document QA
 
-## 项目介绍
+An evidence-seeking agent for answering questions over long enterprise PDFs, including financial reports and filings. When the first search misses an entity, a metric, or a second page of evidence, the agent rewrites the query and searches again. It answers when the evidence supports the requested claim and abstains when the available documents are insufficient.
 
-这是一个面向企业知识库场景的 Agentic RAG 系统，适合处理财报、公告、合同、制度文档等长文档检索问答任务。在这类落地场景里，问题常常会遇到别名不一致、证据跨页、指标分散、召回噪声高、以及文档中根本没有答案等情况；系统的目标不是只做一次检索后强行回答，而是在证据不足时继续寻找、补全或选择拒答。
+On a 100-question enterprise PDF benchmark, iterative RAG improved **exact match from 6% to 26%** and **F1 from 0.274 to 0.377** over single-pass RAG.
 
-核心方法是一个 evidence thinking loop：系统先检索并重排候选证据，再判断当前证据是否足够支持回答；如果发现缺失关系或证据不完整，就重写查询并进行下一轮检索；随后把多轮证据合并，直到可以生成有依据的答案，或者在证据不足时明确 abstain。
+## See the agent in action
 
-<p align="center">
-  <img src="imgs/workflow.png" alt="Iterative evidence-seeking RAG workflow" width="860">
-</p>
+| Question | Observed behavior |
+| --- | --- |
+| How many vacation days do new employees accrue? | Answers **15 days per calendar year**, prorated from the start date, and cites the relevant policy chunk. [Answer trace](results/agent_trace_answer.json) |
+| What is the company's policy on pet insurance? | Abstains because the policy handbook provides insufficient support. The trace records the retrieved scores and refusal reason. [Abstention trace](results/agent_trace_ood.json) |
 
-整体流程包括：
+These saved traces use the sample handbook and can be inspected without running a model. The answer trace uses the extractive mock backend. In the enterprise PDF benchmark, a multi-hop case required linking a 2022 acquisition with adjusted EPS and ROE. The first retrieval pass missed part of the evidence, so the agent issued follow-up queries and combined the results before answering.
 
-```text
-Question
-  -> vector retrieval
-  -> optional reranking
-  -> evidence gap detection
-  -> query rewrite + retry when evidence is weak
-  -> grounded answer or abstention
-```
+## Architecture
 
-主要组件包括：
+![Iterative evidence-seeking RAG workflow](imgs/workflow.png)
 
-- 使用 Docling 完成 PDF 解析与切分。
-- 基于持久化 chunk index 的 FAISS 向量检索。
-- 使用 cross-encoder reranking，并提供 lexical fallback。
-- Evidence-aware agent loop，支持 query rewriting、retry tracking 和 refusal behavior。
-- 面向 public datasets 和本地 enterprise PDF benchmark 的 benchmark runners。
+| Stage | Implementation |
+| --- | --- |
+| Ingest and index | [Docling PDF parsing](src/ingest/docling_parser.py) preserves page metadata for chunk provenance. BGE embeddings support similarity search over a persisted [FAISS index](src/indexing/faiss_index.py). |
+| Plan and rank | The [planner](src/agent/planner.py) classifies the question and outlines a tool sequence. The [reranker](src/retrieval/reranker.py) scores candidate passages with a BGE cross-encoder and supports a lexical fallback. |
+| Assess and retrieve again | The [executor](src/agent/executor.py) applies an evidence policy, checks for [missing evidence](src/agent/evidence_gap.py), rewrites targeted queries, and merges newly retrieved chunks within a bounded retry budget. |
+| Answer or abstain | The agent returns a grounded answer with chunk citations or records why it abstained. [Trace logging](src/agent/trace_logger.py) captures tool calls, evidence, and the final decision. The benchmark uses a dedicated [iterative runner](src/eval/benchmark_agentic_runner.py) and a Qwen3-8B endpoint via vLLM. |
 
-## Eval
+## Evaluation
 
-### Enterprise PDF Benchmark
+### Enterprise PDFs
 
-为了评估企业 PDF 场景下的检索鲁棒性，项目构建了自定义 benchmark：`rag_challenge_test_set`。该数据集基于 Docling 解析后的企业 PDF、切分后的文档语料，以及 FAISS 向量检索构建。
-
-问题类型包括：
-
-- `fact_qa`
-- `numerical`
-- `multi_hop`
-- `boolean`
-- `ood`
-
-benchmark 有意覆盖了企业检索中常见的困难情况：
-
-- alias mismatch
-- cross-page evidence
-- retrieval ambiguity
-- noisy retrieval space
-- unsupported/OOD questions
-
-Answer quality and retrieval metrics:
+The [100-question dataset](data/eval/rag_challenge_test_set.jsonl) covers factual, numerical, multi-hop, boolean, and out-of-distribution (OOD) questions. The [benchmark review](data/eval/rag_challenge_test_set_review.md) documents the dataset. Cases include entity aliases, evidence spread across pages, and plausible distractors for unsupported questions.
 
 | setting | n | EM | F1 | numeric_match | boolean_acc | retrieval_hit_rate | evidence_recall@5 | MRR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -60,8 +37,6 @@ Answer quality and retrieval metrics:
 | reranker_rag | 100 | 0.050 | 0.307 | 0.240 | 0.000 | 0.800 | 0.800 | 0.775 |
 | iterative_agentic_rag | 100 | 0.260 | 0.377 | 0.170 | 0.000 | 0.800 | 0.800 | 0.788 |
 
-Abstention, agent behavior, and runtime metrics:
-
 | setting | abstention_rate | refusal_accuracy | avg_retry_count | rewrite_rate | evidence_gap_rate | final_evidence_count_avg | avg_latency_sec |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | no_rag | 0.800 | 0.550 | 0.000 | 0.000 | 0.000 | 0.000 | 0.194 |
@@ -69,20 +44,14 @@ Abstention, agent behavior, and runtime metrics:
 | reranker_rag | 0.450 | 0.850 | 0.000 | 0.000 | 0.000 | 0.000 | 0.670 |
 | iterative_agentic_rag | 0.520 | 1.000 | 0.800 | 0.600 | 0.600 | 5.000 | 0.664 |
 
-在 noisy enterprise retrieval 条件下，iterative evidence refinement 带来了最明显的提升，相比 single-shot retrieval baseline 显著提高了 EM/F1。
+At the reported cutoff, basic and iterative RAG both reached 0.800 evidence recall. The iterative run improved overall answer quality and refused all examples scored for refusal, while numeric match fell from 0.180 to 0.170. Refusal accuracy is computed only on OOD examples or examples with a gold abstention.
 
-典型 multi-hop case 中，问题需要把 2022 年的 acquisition 证据和 adjusted diluted EPS、adjusted ROE 等分散指标连接起来。初始检索没有拿到完整证据，agent 检测到 evidence gap 后重写查询，补充检索，并基于多轮证据生成答案。
+### HotpotQA and FinanceBench
 
-典型 OOD case 中，问题询问 Apple 的研发费用，但语料中只包含来自 Holley 的相似干扰项。agent 判断当前证据无法支持 Apple-specific answer，最终输出 `Not sure based on the provided documents.`，避免复制错误公司的指标。
+These runs use question-associated context from HotpotQA and dataset-provided evidence from FinanceBench as the retrieval corpus. On these 50-example runs, basic RAG scored higher on F1 for both datasets. On FinanceBench, iterative RAG abstained more often (42% versus 14% with basic RAG). These results show where stricter evidence checks can reduce answer coverage even when relevant passages are available.
 
-### Public Benchmark
-
-项目还在 HotpotQA 和 FinanceBench 上进行标准化对比。这些实验使用 benchmark-native evidence retrieval：
-
-- HotpotQA uses dataset-provided context as the retrieval corpus.
-- FinanceBench uses dataset-provided evidence as the retrieval corpus.
-
-Answer quality and retrieval metrics:
+<details>
+<summary>Full public benchmark results</summary>
 
 | dataset | setting | n | EM | F1 | numeric_match | boolean_acc | retrieval_hit_rate | evidence_recall@5 | MRR |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -95,8 +64,6 @@ Answer quality and retrieval metrics:
 | hotpotqa | reranker_rag | 50 | 0.480 | 0.565 | 0.140 | 0.889 | 1.000 | 0.809 | 0.857 |
 | hotpotqa | iterative_agentic_rag | 50 | 0.480 | 0.539 | 0.140 | 0.778 | 1.000 | 0.848 | 0.886 |
 
-Abstention, agent behavior, and runtime metrics:
-
 | dataset | setting | abstention_rate | avg_retry_count | rewrite_rate | evidence_gap_rate | final_evidence_count_avg | avg_latency_sec |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | financebench | no_rag | 0.700 | 0.000 | 0.000 | 0.000 | 0.000 | 0.420 |
@@ -108,39 +75,37 @@ Abstention, agent behavior, and runtime metrics:
 | hotpotqa | reranker_rag | 0.160 | 0.000 | 0.000 | 0.000 | 0.000 | 0.192 |
 | hotpotqa | iterative_agentic_rag | 0.240 | 0.420 | 0.340 | 0.340 | 4.940 | 0.194 |
 
-在 constrained benchmark-native retrieval setting 下，iterative refinement 主要体现为 evidence-aware abstention 和 retry behavior，而不是带来大幅检索增益。
+</details>
 
-## Quick Start
+## Run the benchmark
 
-启动 vLLM API：
-
-```bash
-bash scripts/serve_qwen3_8b_vllm.sh
-```
-
-运行企业 PDF benchmark：
+Install dependencies with Python 3.11+. Rebuild the index from the checked-in PDFs. The checked-in enterprise index lacks the chunk manifest required by the retriever. Indexing may download Docling and BGE model weights on the first run.
 
 ```bash
-python scripts/run_eval.py --dataset rag_challenge_test_set --setting iterative_agentic_rag --max_examples 100
+python -m pip install -r requirements.txt docling
+
+python scripts/parse_docs.py \
+  --input_dir data/raw_docs/rag_challenge_test_set \
+  --output outputs/enterprise_chunks.jsonl
+python scripts/build_index.py \
+  --chunks outputs/enterprise_chunks.jsonl \
+  --index_dir data/processed/rag_challenge_test_index
 ```
 
-可支持问题子集 `multi_hop`、`ood` 以及 `requires_rewrite` 的分类评估场景：
+Start a Qwen3-8B OpenAI-compatible vLLM endpoint. [The provided launcher](scripts/serve_qwen3_8b_vllm.sh) uses a local model path. Update that path for your environment and match the server settings in [the YAML config](configs/default.yaml). The default endpoint is `http://localhost:8000/v1` with the model name `qwen3-8b`.
 
 ```bash
-python scripts/run_subset_eval.py --subset_type multi_hop
-python scripts/run_subset_eval.py --subset_type ood
-python scripts/run_subset_eval.py --subset_type requires_rewrite
+for setting in no_rag basic_rag reranker_rag iterative_agentic_rag; do
+  python scripts/run_eval.py --dataset rag_challenge_test_set \
+    --setting "$setting" --max_examples 100 \
+    --output_dir outputs/enterprise_eval
+done
+
+python scripts/summarize_results.py --input_dir outputs/enterprise_eval
 ```
 
-运行 `hotpot_qa` 和 `financebench` 的 公开benchmark：
+Use `--mock` to exercise the workflow without a running LLM endpoint after building the retrieval index. [The subset runner](scripts/run_subset_eval.py) supports `multi_hop`, `ood`, and `requires_rewrite`. The same evaluation CLI accepts `hotpotqa` and `financebench` as dataset names.
 
-```bash
-python scripts/run_eval.py --dataset hotpotqa --setting basic_rag --max_examples 50
-python scripts/run_eval.py --dataset financebench --setting reranker_rag --max_examples 50
-```
+## Related work sample
 
-汇总结果：
-
-```bash
-python scripts/summarize_results.py --input_dir outputs/eval_results_rag_challenge
-```
+[Qwen3 Post-Training and QA Reliability](https://github.com/ShellyLeee/llm-finetune-rag) covers parameter-efficient adaptation and token-confidence evaluation for open-domain QA.
